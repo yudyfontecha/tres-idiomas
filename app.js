@@ -20,9 +20,12 @@
 
   var KEY = "tres-idiomas";
   var KKEY = "tres-idiomas-clave";
+  var MAX_LINEAS = 30;
   var state = {
-    mode:"traducir", current:null, history:[],
-    convLang:"en", focus:"en", etapa:"oir", looping:false
+    mode:"traducir", history:[],
+    lista:[],            /* [{es,en,no,nl}] — la lista que se aprende */
+    idx:0,               /* frase en la que se practica */
+    convLang:"en", focus:"en", etapa:"oir", looping:false, vueltas:0
   };
   var apiKey = "";
 
@@ -33,12 +36,21 @@
       if(raw){
         var d = JSON.parse(raw);
         if(d && Array.isArray(d.history)) state.history = d.history;
+        if(d && Array.isArray(d.lista)) state.lista = d.lista;
         if(d && d.convLang) state.convLang = d.convLang;
+        if(d && d.focus) state.focus = d.focus;
       }
     }catch(e){}
   }
   function save(){
-    try{ localStorage.setItem(KEY, JSON.stringify({ history: state.history.slice(0,300), convLang: state.convLang })); }catch(e){}
+    try{
+      localStorage.setItem(KEY, JSON.stringify({
+        history: state.history.slice(0,300),
+        lista: state.lista.slice(0, MAX_LINEAS),
+        convLang: state.convLang,
+        focus: state.focus
+      }));
+    }catch(e){}
   }
 
   var $ = function(id){ return document.getElementById(id); };
@@ -131,6 +143,55 @@
       LANGS.forEach(function(L){ r[L.code] = tidy(tr[L.code]); });
       return r;
     });
+  }
+
+  /* varias frases en una sola llamada; devuelve [{es,en,no,nl}] */
+  function translateBatch(lineas){
+    var numeradas = lineas.map(function(l, i){ return (i+1) + ". " + l; }).join("\n");
+    var prompt =
+      "Traduce cada una de estas " + lineas.length + " frases del español al inglés, al noruego bokmål y al neerlandés.\n" +
+      "Responde ÚNICAMENTE con un arreglo JSON, sin explicaciones y sin marcas de código.\n" +
+      "Debe tener exactamente " + lineas.length + " elementos, en el mismo orden.\n" +
+      'Formato de cada elemento: {"en":"...","no":"...","nl":"..."}\n\nFrases:\n' + numeradas;
+    return withRetry(function(){
+      return callModel(TEXT_MODEL, { contents:[ { parts:[ { text: prompt } ] } ] });
+    }).then(function(res){
+      if(!res.ok) throw new Error(explainError(res));
+      var data; try{ data = JSON.parse(res.txt); }catch(e){ throw new Error("Respuesta ilegible del traductor."); }
+      var out = "";
+      try{
+        var parts = data.candidates[0].content.parts;
+        for(var i=0;i<parts.length;i++) if(parts[i].text) out += parts[i].text;
+      }catch(e){}
+      if(!out) throw new Error("El traductor no devolvió texto.");
+      var clean = out.replace(/```json/gi,"").replace(/```/g,"").trim();
+      var arr; try{ arr = JSON.parse(clean); }catch(e){ throw new Error("El traductor no respondió en el formato esperado."); }
+      if(!Array.isArray(arr) || arr.length !== lineas.length){
+        throw new Error("El traductor devolvió un número distinto de frases.");
+      }
+      return lineas.map(function(es, i){
+        var item = { es: es };
+        LANGS.forEach(function(L){ item[L.code] = tidy(arr[i] && arr[i][L.code]); });
+        return item;
+      });
+    });
+  }
+
+  /* respaldo: una por una, en orden */
+  function translateUnaAUna(lineas){
+    var out = [];
+    var i = 0;
+    function next(){
+      if(i >= lineas.length) return Promise.resolve(out);
+      var es = lineas[i++];
+      return translateAll(es).then(function(r){
+        var item = { es: es };
+        LANGS.forEach(function(L){ item[L.code] = r[L.code]; });
+        out.push(item);
+        return next();
+      });
+    }
+    return next();
   }
 
   function translateToEs(text, from){
@@ -240,13 +301,32 @@
     return url;
   }
 
+  var enCurso = {};   /* peticiones de voz ya en vuelo, para no pedir dos veces lo mismo */
+
   function fetchVoice(text, L){
     var ck = L.code + "|" + text;
     if(audioCache[ck]) return Promise.resolve(audioCache[ck]);
-    return dbGet(ck).then(function(blob){
+    if(enCurso[ck]) return enCurso[ck];
+    var p = dbGet(ck).then(function(blob){
       if(blob) return remember(ck, blob);
       return askVoice(text, L, ck);
     });
+    enCurso[ck] = p;
+    p.then(function(){ delete enCurso[ck]; }, function(){ delete enCurso[ck]; });
+    return p;
+  }
+
+  /* pide por adelantado las voces que vienen, para que no haya espera entre frases */
+  function prefetch(items, L, cuantas){
+    var n = 0;
+    for(var i=0;i<items.length && n<(cuantas||3);i++){
+      var t = tidy(items[i]);
+      if(!t) continue;
+      var ck = L.code + "|" + t;
+      if(audioCache[ck] || enCurso[ck]) continue;
+      fetchVoice(t, L).catch(function(){});
+      n++;
+    }
   }
 
   function askVoice(text, L, ck){
@@ -436,76 +516,103 @@
   }
 
   /* ---------- traducir ---------- */
+  var cargando = false;
+
   function renderCards(){
     var box = $("cards");
     box.textContent = "";
-    LANGS.forEach(function(L){
-      var r = state.current ? state.current[L.code] : null;
-      var card = document.createElement("div");
-      card.className = "lang";
-      card.style.setProperty("--accent", L.accent);
-      var body = document.createElement("div"); body.className = "body";
-      var n = document.createElement("div"); n.className = "name"; n.textContent = L.label;
-      var t = document.createElement("div");
-      if(r && r.text){ t.className = "text"; t.textContent = r.text; }
-      else if(r && r.loading){ t.className = "text placeholder"; t.textContent = "Traduciendo…"; }
-      else { t.className = "text placeholder"; t.textContent = "—"; }
-      body.appendChild(n); body.appendChild(t);
-      var b = document.createElement("button");
-      b.className = "play";
-      b.setAttribute("aria-label","Escuchar en " + L.label.toLowerCase());
-      b.appendChild(icon(SPK_D));
-      b.disabled = !(r && r.text);
-      b.addEventListener("click", function(){
-        b.setAttribute("data-busy","true");
-        say(r.text, L).then(function(){ b.removeAttribute("data-busy"); });
+    var wrap = $("goLearnWrap");
+
+    if(cargando){
+      var c = document.createElement("div");
+      c.className = "empty";
+      c.textContent = "Traduciendo…";
+      box.appendChild(c);
+      wrap.className = "goLearn hidden";
+      return;
+    }
+    if(!state.lista.length){ wrap.className = "goLearn hidden"; return; }
+
+    /* una sola frase: las tres tarjetas grandes */
+    if(state.lista.length === 1){
+      var item = state.lista[0];
+      LANGS.forEach(function(L){
+        var txt = item[L.code];
+        var card = document.createElement("div");
+        card.className = "lang";
+        card.style.setProperty("--accent", L.accent);
+        var body = document.createElement("div"); body.className = "body";
+        var n = document.createElement("div"); n.className = "name"; n.textContent = L.label;
+        var t = document.createElement("div");
+        if(txt){ t.className = "text"; t.textContent = txt; }
+        else { t.className = "text placeholder"; t.textContent = "—"; }
+        body.appendChild(n); body.appendChild(t);
+        var b = document.createElement("button");
+        b.className = "play";
+        b.setAttribute("aria-label","Escuchar en " + L.label.toLowerCase());
+        b.appendChild(icon(SPK_D));
+        b.disabled = !txt;
+        b.addEventListener("click", function(){
+          b.setAttribute("data-busy","true");
+          say(txt, L).then(function(){ b.removeAttribute("data-busy"); });
+        });
+        card.appendChild(body); card.appendChild(b);
+        box.appendChild(card);
       });
-      card.appendChild(body); card.appendChild(b);
-      box.appendChild(card);
+      wrap.className = "goLearn";
+      $("goLearn").textContent = "Aprenderla";
+      return;
+    }
+
+    /* varias frases: filas compactas */
+    state.lista.forEach(function(item, i){
+      var el = document.createElement("div"); el.className = "item";
+      var es = document.createElement("div"); es.className = "es";
+      es.textContent = (i+1) + ". " + item.es;
+      el.appendChild(es);
+      LANGS.forEach(function(L){
+        var val = item[L.code];
+        if(!val) return;
+        var row = document.createElement("div"); row.className = "row";
+        var tag = document.createElement("span"); tag.className = "tag";
+        tag.style.color = L.accent; tag.textContent = L.short;
+        var tr = document.createElement("span"); tr.className = "tr"; tr.textContent = val;
+        var b = document.createElement("button");
+        b.className = "mini"; b.style.color = L.accent;
+        b.setAttribute("aria-label","Escuchar en " + L.label.toLowerCase());
+        b.appendChild(icon(SPK_D));
+        b.addEventListener("click", function(){ say(val, L); });
+        row.appendChild(tag); row.appendChild(tr); row.appendChild(b);
+        el.appendChild(row);
+      });
+      box.appendChild(el);
     });
+    wrap.className = "goLearn";
+    $("goLearn").textContent = "Aprender estas " + state.lista.length;
   }
 
-  var busy = false;
-  function doTranslate(text){
-    text = tidy(text);
-    if(!text || busy) return;
-    if(!apiKey){ noteT("Primero pega tu clave en «Mi clave», arriba."); return; }
-    busy = true; noteT("");
-    $("saidEs").textContent = text;
-    $("hintEs").textContent = "Traduciendo…";
-    state.current = { es: text };
-    LANGS.forEach(function(L){ state.current[L.code] = { loading:true }; });
+  function cargarLista(items, hablar){
+    state.lista = items;
+    state.idx = 0;
+    state.etapa = "oir";
+    state.looping = false;
+    state.vueltas = 0;
+    save();
     renderCards();
-
-    translateAll(text).then(function(r){
-      state.current = { es: text };
-      LANGS.forEach(function(L){ state.current[L.code] = { text: r[L.code] }; });
-      renderCards();
-      pushHistory(text);
-      state.focus = "en"; state.etapa = "oir";
-      renderAprender();
-      $("hintEs").textContent = "Toca y habla en español";
-      busy = false;
-      return sayChain();
-    }).catch(function(err){
-      busy = false;
-      $("hintEs").textContent = "Toca y habla en español";
-      state.current = { es: text };
-      renderCards();
-      noteT(err.message || "No se pudo traducir.");
-    });
+    renderAprender();
+    if(hablar && items.length === 1){
+      var chain = [];
+      LANGS.forEach(function(L){ if(items[0][L.code]) chain.push({ text:items[0][L.code], L:L }); });
+      sayChain(chain);
+    }
   }
 
-  function sayChain(){
-    var chain = [];
-    LANGS.forEach(function(L){
-      var r = state.current && state.current[L.code];
-      if(r && r.text) chain.push({ text:r.text, L:L });
-    });
+  function sayChain(chain){
     var i = 0;
     function next(){
       if(i >= chain.length) return Promise.resolve();
       var item = chain[i++];
+      prefetch(chain.slice(i).map(function(x){ return x.text; }), item.L, 1);
       return say(item.text, item.L).then(function(){
         return new Promise(function(r){ setTimeout(r, 500); });
       }).then(next);
@@ -513,11 +620,64 @@
     return next();
   }
 
+  function lineasDe(texto){
+    return String(texto || "").split("\n")
+      .map(function(l){ return tidy(l.replace(/^\s*\d+[.)]\s*/, "")); })
+      .filter(function(l){ return l.length > 0; });
+  }
+
+  function doTranslate(texto){
+    if(cargando) return;
+    var lineas = lineasDe(texto);
+    if(!lineas.length) return;
+    if(!apiKey){ noteT("Primero pega tu clave en «Mi clave», arriba."); return; }
+    if(lineas.length > MAX_LINEAS){
+      noteT("Son " + lineas.length + " frases. Máximo " + MAX_LINEAS + " por vez; deja el resto para la siguiente.");
+      lineas = lineas.slice(0, MAX_LINEAS);
+    } else {
+      noteT("");
+    }
+
+    cargando = true;
+    $("saidEs").textContent = lineas.length === 1 ? lineas[0] : (lineas.length + " frases");
+    $("hintEs").textContent = lineas.length === 1 ? "Traduciendo…" : "Traduciendo las " + lineas.length + "…";
+    renderCards();
+
+    var trabajo = (lineas.length === 1)
+      ? translateAll(lineas[0]).then(function(r){
+          var item = { es: lineas[0] };
+          LANGS.forEach(function(L){ item[L.code] = r[L.code]; });
+          return [item];
+        })
+      : translateBatch(lineas).catch(function(){ return translateUnaAUna(lineas); });
+
+    trabajo.then(function(items){
+      cargando = false;
+      $("hintEs").textContent = "Toca y habla en español";
+      items.forEach(pushHistory);
+      cargarLista(items, true);
+    }).catch(function(err){
+      cargando = false;
+      $("hintEs").textContent = "Toca y habla en español";
+      renderCards();
+      noteT(err.message || "No se pudo traducir.");
+    });
+  }
+
+  function contarLineas(){
+    var n = lineasDe($("inEs").value).length;
+    $("countEs").textContent = n === 0
+      ? ("Una frase por renglón. Hasta " + MAX_LINEAS + ".")
+      : (n === 1 ? "1 frase" : (n + " frases"));
+  }
+
   $("goEs").addEventListener("click", function(){
-    var v = $("inEs").value; $("inEs").value = ""; doTranslate(v);
+    var v = $("inEs").value; $("inEs").value = ""; contarLineas(); doTranslate(v);
   });
-  $("inEs").addEventListener("keydown", function(e){
-    if(e.key === "Enter"){ e.preventDefault(); $("goEs").click(); }
+  $("inEs").addEventListener("input", contarLineas);
+  $("goLearn").addEventListener("click", function(){
+    setMode("aprender");
+    window.scrollTo({ top:0, behavior:"smooth" });
   });
 
   var micEs = $("micEs");
@@ -537,93 +697,150 @@
   });
 
   /* ---------- aprender ---------- */
-  function phraseOf(code){
-    var r = state.current && state.current[code];
-    return (r && r.text) ? r.text : null;
+  function textosDe(code){
+    var out = [];
+    state.lista.forEach(function(it){ if(it[code]) out.push(it[code]); });
+    return out;
   }
-  function hasPhrases(){ return !!(state.current && phraseOf("en")); }
+  function fraseActual(){
+    var it = state.lista[state.idx];
+    if(!it) return null;
+    return it[state.focus] || null;
+  }
 
   function renderAprender(){
-    $("aprEs").textContent = state.current && state.current.es ? state.current.es : "Traduce algo primero, en la pestaña Traducir";
+    var L = lang(state.focus);
+    var hay = state.lista.length > 0;
+
+    /* selector de idioma */
+    var ch = $("aprChips");
+    ch.textContent = "";
+    LANGS.forEach(function(X){
+      var b = document.createElement("button");
+      b.className = "chip";
+      b.textContent = X.label;
+      b.setAttribute("aria-pressed", String(X.code === state.focus));
+      b.addEventListener("click", function(){
+        if(X.code === state.focus) return;
+        state.looping = false; stopAudio(); letSleep();
+        state.focus = X.code; state.vueltas = 0;
+        $("result").className = "result hidden";
+        save(); renderAprender();
+        prefetch(textosDe(X.code), X, 3);
+      });
+      ch.appendChild(b);
+    });
 
     $("stepOir").setAttribute("aria-selected", String(state.etapa === "oir"));
     $("stepDecir").setAttribute("aria-selected", String(state.etapa === "decir"));
     $("etapaOir").className = state.etapa === "oir" ? "" : "hidden";
     $("etapaDecir").className = state.etapa === "decir" ? "" : "hidden";
 
+    /* lista en el idioma elegido */
     var list = $("oirList");
     list.textContent = "";
-    LANGS.forEach(function(L){
-      var p = phraseOf(L.code);
-      var d = document.createElement("div");
-      d.className = "ll";
-      d.style.setProperty("--accent", L.accent);
-      d.setAttribute("data-lang", L.code);
-      var n = document.createElement("div"); n.className = "n"; n.textContent = L.label;
-      var t = document.createElement("div"); t.className = "t"; t.textContent = p || "—";
-      d.appendChild(n); d.appendChild(t);
-      list.appendChild(d);
-    });
+    if(!hay){
+      var e = document.createElement("div");
+      e.className = "empty";
+      e.textContent = "Sin lista todavía. Escribe tus frases en Traducir, una por renglón.";
+      list.appendChild(e);
+    } else {
+      state.lista.forEach(function(it, i){
+        var d = document.createElement("div");
+        d.className = "ll";
+        d.style.setProperty("--accent", L.accent);
+        d.setAttribute("data-i", String(i));
+        var num = document.createElement("div"); num.className = "num"; num.textContent = (i+1) + " / " + state.lista.length;
+        var t = document.createElement("div"); t.className = "t"; t.textContent = it[state.focus] || "—";
+        var es = document.createElement("div"); es.className = "es"; es.textContent = it.es;
+        d.appendChild(num); d.appendChild(t); d.appendChild(es);
+        d.addEventListener("click", function(){
+          state.looping = false; stopAudio(); letSleep();
+          state.idx = i; state.etapa = "decir";
+          $("result").className = "result hidden";
+          $("decirHint").textContent = "Toca y dila";
+          renderAprender();
+        });
+        list.appendChild(d);
+      });
+    }
 
-    var L = lang(state.focus);
+    /* etapa repetir */
     var card = $("focusCard");
     card.style.setProperty("--accent", L.accent);
     $("focusLang").textContent = L.label;
-    $("focusText").textContent = phraseOf(L.code) || "—";
-    $("focusListen").disabled = !phraseOf(L.code);
+    var it = state.lista[state.idx];
+    $("focusEs").textContent = it ? it.es : "";
+    $("focusText").textContent = fraseActual() || "—";
+    $("focusListen").disabled = !fraseActual();
+    $("frasePos").textContent = hay ? ("Frase " + (state.idx+1) + " de " + state.lista.length) : "";
+    $("prevFrase").disabled = !hay || state.idx === 0;
+    $("nextFrase").disabled = !hay || state.idx >= state.lista.length - 1;
 
-    var idx = indexOfLang(state.focus);
-    $("nextLang").textContent = (idx < LANGS.length - 1)
-      ? ("Vamos por el " + LANGS[idx+1].label.toLowerCase())
-      : "Terminar";
-    $("advanceNote").textContent = "";
-    $("loopBtn").textContent = state.looping ? "Parar" : "Escuchar en bucle";
+    $("loopBtn").textContent = state.looping ? "Parar" : ("Escuchar en bucle · " + L.label.toLowerCase());
     $("loopBtn").setAttribute("data-on", String(state.looping));
+    if(!state.looping){
+      $("loopHint").textContent = hay
+        ? ("Suenan las " + state.lista.length + " frases en " + L.label.toLowerCase() + ", vuelta tras vuelta")
+        : "Primero haz tu lista en Traducir";
+    }
   }
 
-  function markNow(code){
+  function markNow(i){
     Array.prototype.forEach.call(document.querySelectorAll(".ll"), function(d){
-      d.setAttribute("data-now", String(d.getAttribute("data-lang") === code));
+      d.setAttribute("data-now", String(d.getAttribute("data-i") === String(i)));
     });
   }
 
+  function loopHint(){
+    var L = lang(state.focus);
+    $("loopHint").textContent = "Sonando en " + L.label.toLowerCase() +
+      " · vuelta " + (state.vueltas + 1) + ". La pantalla se queda encendida. Toca Parar cuando quieras";
+  }
+
+  /* una vuelta: toda la lista, en el idioma elegido */
   function loopOnce(){
+    var L = lang(state.focus);
+    var textos = textosDe(L.code);
     var i = 0;
     function step(){
       if(!state.looping) return Promise.resolve();
-      if(i >= LANGS.length) return Promise.resolve();
-      var L = LANGS[i++];
-      var p = phraseOf(L.code);
+      if(i >= state.lista.length) return Promise.resolve();
+      var pos = i++;
+      var p = state.lista[pos] && state.lista[pos][L.code];
       if(!p) return step();
-      markNow(L.code);
+      markNow(pos);
+      prefetch(textos.slice(pos+1), L, 2);
       return say(p, L).then(function(){
-        return new Promise(function(r){ setTimeout(r, 700); });
+        return new Promise(function(r){ setTimeout(r, 650); });
       }).then(step);
     }
     return step();
   }
   function runLoop(){
     if(!state.looping) return;
+    loopHint();
     loopOnce().then(function(){
       if(!state.looping) return;
-      setTimeout(function(){
-        if(state.looping) runLoop();
-      }, 1200);
+      state.vueltas++;
+      setTimeout(function(){ if(state.looping) runLoop(); }, 1100);
     });
   }
 
   $("loopBtn").addEventListener("click", function(){
-    if(!hasPhrases()){ $("loopHint").textContent = "Traduce algo primero."; return; }
+    if(!state.lista.length){ $("loopHint").textContent = "Primero haz tu lista en Traducir."; return; }
     if(state.looping){
-      state.looping = false; stopAudio(); letSleep(); markNow("");
-      $("loopHint").textContent = "Cuando lo tengas en el oído, pasa a Repetir";
+      state.looping = false; stopAudio(); letSleep(); markNow(-1);
       renderAprender();
+      $("loopHint").textContent = "Dio " + state.vueltas + (state.vueltas === 1 ? " vuelta" : " vueltas") +
+        ". Cuando lo tengas en el oído, pasa a Repetir";
       return;
     }
     state.looping = true;
+    state.vueltas = 0;
     keepAwake();
-    $("loopHint").textContent = "Sonando… la pantalla se queda encendida. Toca Parar cuando quieras";
     renderAprender();
+    prefetch(textosDe(state.focus), lang(state.focus), 3);
     runLoop();
   });
 
@@ -635,21 +852,21 @@
   });
 
   $("focusListen").addEventListener("click", function(){
-    var L = lang(state.focus), p = phraseOf(L.code);
-    if(p) say(p, L);
+    var p = fraseActual();
+    if(p) say(p, lang(state.focus));
   });
 
-  $("nextLang").addEventListener("click", function(){
-    var idx = indexOfLang(state.focus);
-    if(idx < LANGS.length - 1){
-      state.focus = LANGS[idx+1].code;
-      $("result").className = "result hidden";
-      $("decirHint").textContent = "Toca y dila";
-      renderAprender();
-    } else {
-      $("advanceNote").textContent = "Frase dominada. Traduce otra cuando quieras.";
-    }
-  });
+  function irAFrase(n){
+    if(n < 0 || n >= state.lista.length) return;
+    state.looping = false; stopAudio(); letSleep();
+    state.idx = n;
+    $("result").className = "result hidden";
+    $("decirHint").textContent = "Toca y dila";
+    $("advanceNote").textContent = "";
+    renderAprender();
+  }
+  $("prevFrase").addEventListener("click", function(){ irAFrase(state.idx - 1); });
+  $("nextFrase").addEventListener("click", function(){ irAFrase(state.idx + 1); });
 
   function alignScore(target, said){
     var a = words(target), b = words(said);
@@ -677,8 +894,8 @@
   var micDecir = $("micDecir");
   micDecir.appendChild(icon(MIC_D));
   micDecir.addEventListener("click", function(){
-    var L = lang(state.focus), phrase = phraseOf(L.code);
-    if(!phrase){ $("decirHint").textContent = "Traduce algo primero."; return; }
+    var L = lang(state.focus), phrase = fraseActual();
+    if(!phrase){ $("decirHint").textContent = "Primero haz tu lista en Traducir."; return; }
     if(micDecir.getAttribute("data-on") === "true"){ stopListening(); return; }
     state.looping = false; stopAudio(); letSleep();
     micDecir.setAttribute("data-on","true");
@@ -689,15 +906,19 @@
       micDecir.setAttribute("data-on","false");
       $("decirHint").textContent = "Toca y dila";
       var r = alignScore(phrase, said);
-      var idx = indexOfLang(state.focus);
-      var siguiente = (idx < LANGS.length-1) ? LANGS[idx+1].label.toLowerCase() : null;
+
+      var hayOtraFrase = state.idx < state.lista.length - 1;
+      var li = indexOfLang(state.focus);
+      var otroIdioma = (li < LANGS.length - 1) ? LANGS[li+1].label.toLowerCase() : null;
 
       $("resPct").textContent = "Vas " + r.pct + "%";
       $("resPct").style.color = r.pct >= 85 ? "#14524A" : (r.pct >= 50 ? "#B07A16" : "#5A6A5E");
 
       var verdict;
       if(r.pct >= 85){
-        verdict = siguiente ? ("Listo, lo tienes. Vamos por el " + siguiente) : "Listo, lo tienes. Frase dominada.";
+        if(hayOtraFrase) verdict = "Listo, lo tienes. Vamos por la siguiente";
+        else if(otroIdioma) verdict = "Listo, lo tienes. Vamos por el " + otroIdioma;
+        else verdict = "Listo, lo tienes. Lista dominada.";
       } else if(r.pct >= 50){
         verdict = "Vas bien, dale otra vez. Vamos por el 100";
       } else {
@@ -719,7 +940,7 @@
         box.appendChild(document.createTextNode(" "));
       });
 
-      $("advanceNote").textContent = (r.pct < 85 && siguiente)
+      $("advanceNote").textContent = (r.pct < 85)
         ? "Si quieres, la repasas una vez más antes de seguir."
         : "";
       $("result").className = "result";
@@ -814,12 +1035,28 @@
       var usar = document.createElement("button");
       usar.className = "linkish"; usar.textContent = "Practicar";
       usar.addEventListener("click", function(){
-        state.current = { es: item.es };
-        LANGS.forEach(function(L){ state.current[L.code] = { text: item[L.code] || null }; });
-        state.focus = "en"; state.etapa = "oir"; state.looping = false;
+        var uno = { es: item.es };
+        LANGS.forEach(function(L){ uno[L.code] = item[L.code] || ""; });
         $("saidEs").textContent = item.es;
-        renderCards(); renderAprender(); setMode("aprender");
+        cargarLista([uno], false);
+        setMode("aprender");
         window.scrollTo({ top:0, behavior:"smooth" });
+      });
+
+      var agregar = document.createElement("button");
+      agregar.className = "linkish"; agregar.textContent = "Añadir a la lista";
+      agregar.addEventListener("click", function(){
+        if(state.lista.length >= MAX_LINEAS){
+          agregar.textContent = "Lista llena";
+          return;
+        }
+        var ya = state.lista.some(function(x){ return bare(x.es) === bare(item.es); });
+        if(ya){ agregar.textContent = "Ya está"; return; }
+        var uno = { es: item.es };
+        LANGS.forEach(function(L){ uno[L.code] = item[L.code] || ""; });
+        state.lista.push(uno);
+        save(); renderCards(); renderAprender();
+        agregar.textContent = "Añadida (" + state.lista.length + ")";
       });
 
       var del = document.createElement("button");
@@ -829,18 +1066,18 @@
         save(); renderHistory();
       });
 
-      actions.appendChild(usar); actions.appendChild(del);
+      actions.appendChild(usar); actions.appendChild(agregar); actions.appendChild(del);
       foot.appendChild(when); foot.appendChild(actions);
       el.appendChild(foot);
       box.appendChild(el);
     });
   }
-  function pushHistory(es){
-    var item = { id: String(Date.now()) + Math.random().toString(36).slice(2,6), ts: Date.now(), es: es };
+  function pushHistory(it){
+    if(!it || !it.es) return;
+    var item = { id: String(Date.now()) + Math.random().toString(36).slice(2,6), ts: Date.now(), es: it.es };
     var any = false;
     LANGS.forEach(function(L){
-      var r = state.current && state.current[L.code];
-      if(r && r.text){ item[L.code] = r.text; any = true; }
+      if(it[L.code]){ item[L.code] = it[L.code]; any = true; }
     });
     if(!any) return;
     state.history.unshift(item);
@@ -873,11 +1110,17 @@
   /* ---------- arranque ---------- */
   load();
   renderKeyState();
+  contarLineas();
   renderCards();
   renderHistory();
   renderConv();
   renderAprender();
   setMode("traducir");
+  if(state.lista.length){
+    $("saidEs").textContent = state.lista.length === 1
+      ? state.lista[0].es
+      : ("Tu lista: " + state.lista.length + " frases");
+  }
   if(!apiKey){
     $("view-clave").className = "";
     noteT("Pega tu clave de Google para empezar.");
