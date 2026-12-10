@@ -120,6 +120,7 @@
   function translateAll(text){
     var prompt =
       "Traduce la siguiente frase del español al inglés, al noruego bokmål y al neerlandés.\n" +
+      "Traduce como lo diría de verdad una persona nativa hablando en la vida diaria, no como aparece en un libro de texto. Usa el giro natural y corriente de cada idioma, aunque no sea palabra por palabra. Conserva el tono del español: si es informal, informal; si es formal, formal. No agregues nada que la persona no haya dicho.\n" +
       "Responde ÚNICAMENTE con un objeto JSON, sin explicaciones y sin marcas de código.\n" +
       'Formato exacto: {"en":"...","no":"...","nl":"..."}\n\nFrase: ' + text;
     return withRetry(function(){
@@ -145,6 +146,7 @@
     var numeradas = lineas.map(function(l,i){ return (i+1)+". "+l; }).join("\n");
     var prompt =
       "Traduce cada una de estas " + lineas.length + " frases del español al inglés, al noruego bokmål y al neerlandés.\n" +
+      "Traduce como lo diría de verdad una persona nativa hablando en la vida diaria, no como aparece en un libro de texto. Usa el giro natural y corriente de cada idioma, aunque no sea palabra por palabra. Conserva el tono del español: si es informal, informal; si es formal, formal. No agregues nada que la persona no haya dicho.\n" +
       "Responde ÚNICAMENTE con un arreglo JSON, sin explicaciones y sin marcas de código.\n" +
       "Debe tener exactamente " + lineas.length + " elementos, en el mismo orden.\n" +
       'Formato de cada elemento: {"en":"...","no":"...","nl":"..."}\n\nFrases:\n' + numeradas;
@@ -187,7 +189,8 @@
 
   function translateToEs(text, from){
     var prompt = "Traduce al español esta frase que está en " + from.say +
-      ".\nResponde únicamente con la traducción, sin comillas ni explicaciones.\n\nFrase: " + text;
+      ".\nTradúcela como lo diría de verdad una persona hablando, no como en un libro de texto.\n" +
+      "Responde únicamente con la traducción, sin comillas ni explicaciones.\n\nFrase: " + text;
     return withRetry(function(){
       return callModel(TEXT_MODEL, { contents:[ { parts:[ { text: prompt } ] } ] });
     }).then(function(res){
@@ -408,12 +411,26 @@
   }
 
   /* voz de Google primero; si falla, la del dispositivo */
+  var falloVoz = null;
   function say(text, L){
     text = tidy(text);
     if(!text) return Promise.resolve();
     stopAudio();
-    return fetchVoice(text, L).then(playUrl).catch(function(){
-      return sayWithDevice(text, L.tts);
+    function conDispositivo(){ return sayWithDevice(text, L.tts); }
+    return fetchVoice(text, L).then(playUrl).then(function(ok){
+      if(ok) return true;
+      return conDispositivo();
+    }).catch(function(){
+      /* un segundo intento antes de rendirse */
+      return new Promise(function(r){ setTimeout(r, 700); })
+        .then(function(){ return fetchVoice(text, L); })
+        .then(playUrl)
+        .catch(conDispositivo);
+    }).then(function(ok){
+      if(ok === false){
+        falloVoz = L.label.toLowerCase();
+      }
+      return ok;
     });
   }
   function sayEs(text){
@@ -786,6 +803,11 @@
     loopOnce().then(function(){
       if(!state.looping) return;
       state.vueltas++;
+      if(falloVoz){
+        $("loopHint").textContent = "Una frase no sonó en " + falloVoz +
+          ". Puede ser internet o que Google no devolvió el audio; se reintenta en la próxima vuelta.";
+        falloVoz = null;
+      }
       setTimeout(function(){ if(state.looping) runLoop(); }, 1000);
     });
   }
